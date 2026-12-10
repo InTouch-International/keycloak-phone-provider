@@ -17,6 +17,9 @@ import org.keycloak.credential.CredentialModel;
 import org.keycloak.credential.CredentialProvider;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
+import org.keycloak.models.SingleUseObjectProvider;
+import org.keycloak.models.utils.KeycloakModelUtils;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.keycloak.models.UserModel;
 import org.keycloak.services.validation.Validation;
 import org.keycloak.util.JsonSerialization;
@@ -29,12 +32,16 @@ import jakarta.ws.rs.ForbiddenException;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.Date;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 public class DefaultPhoneVerificationCodeProvider implements PhoneVerificationCodeProvider {
 
     private static final Logger logger = Logger.getLogger(DefaultPhoneVerificationCodeProvider.class);
+
+    // Wrong guesses per code; after this many the code is expired and a new one has to be requested
+    private static final int MAX_FAILED_ATTEMPTS = 5;
     private final KeycloakSession session;
 
     DefaultPhoneVerificationCodeProvider(KeycloakSession session) {
@@ -148,14 +155,21 @@ public class DefaultPhoneVerificationCodeProvider implements PhoneVerificationCo
     @Override
     public void validateCode(UserModel user, String phoneNumber, String code, TokenCodeType tokenCodeType) {
 
-        logger.info(String.format("valid %s , phone: %s, code: %s", tokenCodeType, phoneNumber, code));
+        // Never log the code itself
+        logger.info(String.format("validating %s code for phone %s", tokenCodeType, phoneNumber));
 
         TokenCodeRepresentation tokenCode = ongoingProcess(phoneNumber, tokenCodeType);
         if (tokenCode == null)
             throw new BadRequestException(String.format("There is no valid ongoing %s process", tokenCodeType.label));
 
-        if (!tokenCode.getCode().equals(code))
+        if (!tokenCode.getCode().equals(code)) {
+            if (recordFailedAttempt(tokenCode) >= MAX_FAILED_ATTEMPTS) {
+                expireCode(tokenCode.getId());
+                logger.warn(String.format("%s code for phone %s expired after %d incorrect attempts", tokenCodeType, phoneNumber, MAX_FAILED_ATTEMPTS));
+                throw new ForbiddenException("Too many incorrect codes, request a new one");
+            }
             throw new ForbiddenException("Code does not match with expected value");
+        }
 
         logger.info(String.format("User %s correctly answered the %s code", user.getId(), tokenCodeType.label));
 
@@ -163,6 +177,40 @@ public class DefaultPhoneVerificationCodeProvider implements PhoneVerificationCo
 
         if (TokenCodeType.OTP.equals(tokenCodeType))
             updateUserOTPCredential(user, phoneNumber, tokenCode.getCode());
+    }
+
+    /**
+     * Counts a wrong guess for this code in the cluster-wide single-use store (shared by all Keycloak nodes).
+     * Runs in its own transaction: the request's transaction is rolled back by the ForbiddenException that follows.
+     */
+    private int recordFailedAttempt(TokenCodeRepresentation tokenCode) {
+        String key = "phone-code-failures:" + tokenCode.getId();
+        long lifespanSeconds = Math.max(1, (tokenCode.getExpiresAt().getTime() - System.currentTimeMillis()) / 1000);
+        String realmId = getRealm().getId();
+        AtomicInteger failures = new AtomicInteger();
+        KeycloakModelUtils.runJobInTransaction(session.getKeycloakSessionFactory(), s -> {
+            s.getContext().setRealm(s.realms().getRealm(realmId));
+            SingleUseObjectProvider store = s.singleUseObjects();
+            Map<String, String> notes = store.get(key);
+            if (notes == null) {
+                store.put(key, lifespanSeconds, Map.of("count", "1"));
+                failures.set(1);
+            } else {
+                failures.set(Integer.parseInt(notes.getOrDefault("count", "0")) + 1);
+                store.replace(key, Map.of("count", String.valueOf(failures.get())));
+            }
+        });
+        return failures.get();
+    }
+
+    /** Expires the code in its own transaction, so it stays expired when the request is rolled back */
+    private void expireCode(String tokenCodeId) {
+        KeycloakModelUtils.runJobInTransaction(session.getKeycloakSessionFactory(), s -> {
+            TokenCode entity = s.getProvider(JpaConnectionProvider.class).getEntityManager().find(TokenCode.class, tokenCodeId);
+            if (entity != null) {
+                entity.setExpiresAt(new Date());
+            }
+        });
     }
 
     @Override
